@@ -90,7 +90,7 @@ jobs:
           idf.py -DBOARD_TYPE=bread-compact-wifi set-target esp32s3
           idf.py -DBOARD_TYPE=bread-compact-wifi build
           mkdir -p releases
-          esptool.py --chip esp32s3 merge_bin -o releases/merged-binary.bin @build/flash_args
+          (cd build && esptool.py --chip esp32s3 merge-bin -o ../releases/merged-binary.bin @flash_args)
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
