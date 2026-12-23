@@ -21,7 +21,7 @@ jobs:
     container:
       image: espressif/idf:release-v6.1
     outputs:
-      variants: '[{"board":"bread-compact-wifi","target":"esp32s3","language":"en-US"}]'
+            variants: '[{"name":"bread-compact-wifi","board":"bread-compact-wifi","target":"esp32s3","language":"en-US"}]'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
