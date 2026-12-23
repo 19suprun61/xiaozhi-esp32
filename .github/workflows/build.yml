@@ -91,8 +91,10 @@ jobs:
           BUILD_OPTIONS_JSON: ${{ toJSON(matrix.ci_build_options) }}
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py "bread-compact-wifi" --name "bread-compact-wifi" --build-options-json '{"wake_word":"wn9_alexa"}'
-
+          idf.py -DBOARD_TYPE=bread-compact-wifi set-target esp32s3
+          idf.py -DBOARD_TYPE=bread-compact-wifi build
+          mkdir -p releases
+          esptool.py --chip esp32s3 merge_bin -o releases/merged-binary.bin @build/flash_args
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
