@@ -4,6 +4,7 @@
     "builds": [
         {
             "name": "bread-compact-wifi",
+                        "language": "en-US",
             "sdkconfig_append": [
                 "CONFIG_OLED_SSD1306_128X32=y"
             ]
