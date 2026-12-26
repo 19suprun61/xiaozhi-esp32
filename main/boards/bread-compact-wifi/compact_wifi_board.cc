@@ -172,7 +172,7 @@ private:
     Button touch_button_;
     knob_handle_t knob_ = nullptr;
 
-    void InitializeDisplayIc() {
+    void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
             .i2c_port = (i2c_port_t)0,
             .sda_io_num = DISPLAY_SDA_PIN,
@@ -325,7 +325,7 @@ public:
     CompactWifiBoard() :
         boot_button_(BOOT_BUTTON_GPIO),
         touch_button_(TOUCH_BUTTON_GPIO) {
-        InitializeDisplayIc();
+        InitializeDisplayI2c();
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeKnob();
