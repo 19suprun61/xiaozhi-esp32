@@ -1115,12 +1115,6 @@ void Application::HandleStateChangedEvent() {
             }
         audio_service_.EnableVoiceProcessing(false);
         audio_service_.EnableWakeWordDetection(true);
-        Schedule([this]() {
-            vTaskDelay(pdMS_TO_TICKS(1500));
-            if (GetDeviceState() == kDeviceStateIdle) {
-                audio_service_.EnableWakeWordDetection(true);
-            }
-        });
         break;
                   case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
