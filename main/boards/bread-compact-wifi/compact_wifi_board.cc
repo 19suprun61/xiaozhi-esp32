@@ -15,6 +15,7 @@
 #include <esp_crt_bundle.h>
 #include <esp_audio_dec_default.h>
 #include <esp_audio_dec.h>
+#include <esp_heap_caps.h>
 #include <driver/i2c_master.h>
 #include <driver/gpio.h>
 #include <esp_lcd_panel_ops.h>
@@ -25,6 +26,7 @@
 #include <atomic>
 #include <vector>
 #include <string>
+#include <cstring>
 
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
@@ -38,12 +40,12 @@ struct RadioStation {
 };
 
 static const RadioStation kStations[] = {
-    {"DJFM", "https://" "cast.brg.ua" "/djfm_main_public_mp3_hq"},
-    {"Lounge FM", "https://" "cast.mediaonline.net.ua" "/loungefm"},
+    {"DJFM", "http://" "cast.brg.ua:8000" "/djfmfm_main_public_mp3_hq"},
+    {"Lounge FM", "http://" "cast.mediaonline.net.ua" "/loungefm"},
     {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
     {"Українське радіо", "http://" "91.218.213.49:8000" "/ur1-mp3"},
-    {"Радіо Relax", "https://" "online.radiorelax.ua" "/RadioRelax"},
-    {"Радіо Мелодія", "https://" "online.melodiafm.ua" "/MelodiaFM"}
+    {"Радіо Relax", "http://" "online.radiorelax.ua" "/RadioRelax"},
+    {"Радіо Мелодія", "http://" "online.melodiafm.ua" "/MelodiaFM"}
 };
 static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
@@ -55,7 +57,7 @@ public:
         Stop();
         current_index_ = index;
         running_ = true;
-        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 10240, this, 4, &task_handle_, 1);
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 4, &task_handle_, 1);
     }
 
     void Next() {
@@ -65,9 +67,13 @@ public:
     void Stop() {
         running_ = false;
         if (task_handle_ != nullptr) {
-            for (int i = 0; i < 40 && task_handle_ != nullptr; ++i) {
+            for (int i = 0; i < 50 && task_handle_ != nullptr; ++i) {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
+        }
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateIdle) {
+            app.SetDeviceState(kDeviceStateIdle);
         }
     }
 
@@ -84,114 +90,149 @@ private:
     }
 
     void Run() {
+        static bool dec_registered = false;
+        if (!dec_registered) {
+            esp_audio_dec_register_default();
+            dec_registered = true;
+        }
+
         const char* url = kStations[current_index_].url;
         ESP_LOGI(TAG, "Starting radio [%s]: %s", kStations[current_index_].name, url);
 
-        esp_audio_dec_register_default();
-        esp_audio_dec_cfg_t dec_cfg = {};
-        dec_cfg.type = ESP_AUDIO_TYPE_MP3;
-        esp_audio_dec_handle_t decoder = nullptr;
-        if (esp_audio_dec_open(&dec_cfg, &decoder) != ESP_AUDIO_ERR_OK || !decoder) {
-            ESP_LOGE(TAG, "Failed to open MP3 decoder");
-            running_ = false;
-            task_handle_ = nullptr;
-            vTaskDelete(nullptr);
-            return;
+        constexpr size_t kRingSize = 131072; // 128 KB buffer in PSRAM
+        uint8_t* ring = static_cast<uint8_t*>(heap_caps_malloc(kRingSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!ring) {
+            ring = static_cast<uint8_t*>(malloc(32768));
         }
-
-        esp_http_client_config_t http_cfg = {};
-        http_cfg.url = url;
-        http_cfg.timeout_ms = 10000;
-        http_cfg.buffer_size = 8192;
-        http_cfg.user_agent = "Mozilla/5.0";
-        http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        http_cfg.disable_auto_redirect = false;
-        http_cfg.max_redirection_count = 5;
-        esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+        size_t ring_cap = ring ? kRingSize : 32768;
 
         auto codec = Board::GetInstance().GetAudioCodec();
         int out_rate = codec->output_sample_rate();
         if (out_rate <= 0) out_rate = 24000;
 
-        if (esp_http_client_open(client, 0) == ESP_OK) {
-            esp_http_client_fetch_headers(client);
-            std::vector<uint8_t> in_buf(4096);
-            std::vector<uint8_t> out_buf(16384);
-            size_t valid_bytes = 0;
-            double phase = 0.0;
+        while (running_ && ring) {
+            esp_audio_dec_cfg_t dec_cfg = {};
+            dec_cfg.type = ESP_AUDIO_TYPE_MP3;
+            esp_audio_dec_handle_t decoder = nullptr;
+            if (esp_audio_dec_open(&dec_cfg, &decoder) != ESP_AUDIO_ERR_OK || !decoder) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                continue;
+            }
 
-            while (running_) {
-                if (valid_bytes < in_buf.size() / 2) {
-                    int r = esp_http_client_read(client, reinterpret_cast<char*>(in_buf.data() + valid_bytes), in_buf.size() - valid_bytes);
-                    if (r <= 0) {
-                        vTaskDelay(pdMS_TO_TICKS(50));
-                        continue;
-                    }
-                    valid_bytes += r;
-                }
+            esp_http_client_config_t http_cfg = {};
+            http_cfg.url = url;
+            http_cfg.timeout_ms = 10000;
+            http_cfg.buffer_size = 16384;
+            http_cfg.user_agent = "Mozilla/5.0";
+            http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            http_cfg.disable_auto_redirect = false;
+            http_cfg.max_redirection_count = 5;
+            esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
 
-                esp_audio_dec_in_raw_t raw = {};
-                raw.buffer = in_buf.data();
-                raw.len = valid_bytes;
+            if (esp_http_client_open(client, 0) == ESP_OK) {
+                esp_http_client_fetch_headers(client);
+                size_t valid_bytes = 0;
+                double phase = 0.0;
+                std::vector<uint8_t> out_buf(16384);
+                bool prebuffered = false;
+                int empty_reads = 0;
 
-                esp_audio_dec_out_frame_t frame = {};
-                frame.buffer = out_buf.data();
-                frame.len = out_buf.size();
-
-                esp_audio_err_t err = esp_audio_dec_process(decoder, &raw, &frame);
-
-                if (raw.consumed > 0 && raw.consumed <= valid_bytes) {
-                    memmove(in_buf.data(), in_buf.data() + raw.consumed, valid_bytes - raw.consumed);
-                    valid_bytes -= raw.consumed;
-                } else if (err != ESP_AUDIO_ERR_OK) {
-                    valid_bytes = 0;
-                }
-
-                if (err == ESP_AUDIO_ERR_OK && frame.decoded_size > 0) {
-                    esp_audio_dec_info_t info = {};
-                    int in_rate = 44100;
-                    int channels = 2;
-                    if (esp_audio_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
-                        if (info.sample_rate > 0) in_rate = info.sample_rate;
-                        if (info.channel > 0) channels = info.channel;
-                    }
-
-                    const int16_t* src = reinterpret_cast<const int16_t*>(out_buf.data());
-                    int total_samples = frame.decoded_size / sizeof(int16_t);
-                    int in_frames = total_samples / channels;
-
-                    std::vector<int16_t> mono(in_frames);
-                    for (int i = 0; i < in_frames; ++i) {
-                        if (channels >= 2) {
-                            mono[i] = static_cast<int16_t>((static_cast<int32_t>(src[i * channels]) + src[i * channels + 1]) / 2);
+                while (running_) {
+                    // Top up ring buffer from network
+                    if (valid_bytes < ring_cap - 8192) {
+                        int to_read = static_cast<int>(ring_cap - valid_bytes);
+                        if (to_read > 8192) to_read = 8192;
+                        int r = esp_http_client_read(client, reinterpret_cast<char*>(ring + valid_bytes), to_read);
+                        if (r > 0) {
+                            valid_bytes += r;
+                            empty_reads = 0;
+                        } else if (r == 0) {
+                            if (++empty_reads > 60) break; // Reconnect on dropped stream
+                            vTaskDelay(pdMS_TO_TICKS(20));
                         } else {
-                            mono[i] = src[i];
+                            break; // Reconnect on network error
                         }
                     }
 
-                    double step = static_cast<double>(in_rate) / static_cast<double>(out_rate);
-                    std::vector<int16_t> pcm;
-                    pcm.reserve(static_cast<size_t>(in_frames / step) + 4);
-                    while (phase < in_frames) {
-                        pcm.push_back(mono[static_cast<int>(phase)]);
-                        phase += step;
+                    // Wait for 24 KB initial prebuffer so playback never stutters
+                    if (!prebuffered) {
+                        if (valid_bytes < 24576) {
+                            vTaskDelay(pdMS_TO_TICKS(20));
+                            continue;
+                        }
+                        prebuffered = true;
                     }
-                    phase -= in_frames;
 
-                    if (!pcm.empty()) {
-                        codec->EnableOutput(true);
-                        codec->OutputData(pcm);
+                    if (valid_bytes < 1024) {
+                        prebuffered = false;
+                        continue;
+                    }
+
+                    esp_audio_dec_in_raw_t raw = {};
+                    raw.buffer = ring;
+                    raw.len = valid_bytes > 4096 ? 4096 : valid_bytes;
+
+                    esp_audio_dec_out_frame_t frame = {};
+                    frame.buffer = out_buf.data();
+                    frame.len = out_buf.size();
+
+                    esp_audio_err_t err = esp_audio_dec_process(decoder, &raw, &frame);
+
+                    if (raw.consumed > 0 && raw.consumed <= valid_bytes) {
+                        memmove(ring, ring + raw.consumed, valid_bytes - raw.consumed);
+                        valid_bytes -= raw.consumed;
+                    } else if (err != ESP_AUDIO_ERR_OK) {
+                        memmove(ring, ring + 1, valid_bytes - 1);
+                        valid_bytes -= 1;
+                    }
+
+                    if (err == ESP_AUDIO_ERR_OK && frame.decoded_size > 0) {
+                        esp_audio_dec_info_t info = {};
+                        int in_rate = 44100;
+                        int channels = 2;
+                        if (esp_audio_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
+                            if (info.sample_rate > 0) in_rate = info.sample_rate;
+                            if (info.channel > 0) channels = info.channel;
+                        }
+
+                        const int16_t* src = reinterpret_cast<const int16_t*>(out_buf.data());
+                        int total_samples = frame.decoded_size / sizeof(int16_t);
+                        int in_frames = total_samples / channels;
+
+                        std::vector<int16_t> mono(in_frames);
+                        for (int i = 0; i < in_frames; ++i) {
+                            if (channels >= 2) {
+                                mono[i] = static_cast<int16_t>((static_cast<int32_t>(src[i * channels]) + src[i * channels + 1]) / 2);
+                            } else {
+                                mono[i] = src[i];
+                            }
+                        }
+
+                        double step = static_cast<double>(in_rate) / static_cast<double>(out_rate);
+                        std::vector<int16_t> pcm;
+                        pcm.reserve(static_cast<size_t>(in_frames / step) + 4);
+                        while (phase < in_frames) {
+                            pcm.push_back(mono[static_cast<int>(phase)]);
+                            phase += step;
+                        }
+                        phase -= in_frames;
+
+                        if (!pcm.empty()) {
+                            codec->EnableOutput(true);
+                            codec->OutputData(pcm);
+                        }
                     }
                 }
+                esp_http_client_close(client);
             }
-            esp_http_client_close(client);
-        } else {
-            ESP_LOGE(TAG, "Failed to open radio stream: %s", url);
+            esp_http_client_cleanup(client);
+            esp_audio_dec_close(decoder);
+            if (running_) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
         }
 
-        esp_http_client_cleanup(client);
-        esp_audio_dec_close(decoder);
-        esp_audio_dec_unregister_default();
+        if (ring) free(ring);
         running_ = false;
         task_handle_ = nullptr;
         vTaskDelete(nullptr);
