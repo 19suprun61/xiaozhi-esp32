@@ -12,9 +12,11 @@
 
 #include <esp_log.h>
 #include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <esp_audio_dec_default.h>
 #include <esp_audio_dec.h>
 #include <driver/i2c_master.h>
+#include <driver/gpio.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <iot_knob.h>
@@ -43,7 +45,6 @@ static const RadioStation kStations[] = {
     {"Радіо Relax", "https://" "online.radiorelax.ua" "/RadioRelax"},
     {"Радіо Мелодія", "https://" "online.melodiafm.ua" "/MelodiaFM"}
 };
-
 static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
 class InternetRadioPlayer {
@@ -54,7 +55,7 @@ public:
         Stop();
         current_index_ = index;
         running_ = true;
-        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 8192, this, 4, &task_handle_, 1);
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 10240, this, 4, &task_handle_, 1);
     }
 
     void Next() {
@@ -103,6 +104,9 @@ private:
         http_cfg.timeout_ms = 10000;
         http_cfg.buffer_size = 8192;
         http_cfg.user_agent = "Mozilla/5.0";
+        http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        http_cfg.disable_auto_redirect = false;
+        http_cfg.max_redirection_count = 5;
         esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
 
         auto codec = Board::GetInstance().GetAudioCodec();
@@ -175,14 +179,14 @@ private:
                     phase -= in_frames;
 
                     if (!pcm.empty()) {
-                        if (!codec->output_enabled()) {
-                            codec->EnableOutput(true);
-                        }
+                        codec->EnableOutput(true);
                         codec->OutputData(pcm);
                     }
                 }
             }
             esp_http_client_close(client);
+        } else {
+            ESP_LOGE(TAG, "Failed to open radio stream: %s", url);
         }
 
         esp_http_client_cleanup(client);
@@ -279,6 +283,11 @@ private:
     }
 
     void InitializeKnob() {
+        gpio_set_direction(VOLUME_UP_BUTTON_GPIO, GPIO_MODE_INPUT);
+        gpio_set_direction(VOLUME_DOWN_BUTTON_GPIO, GPIO_MODE_INPUT);
+        gpio_pullup_en(VOLUME_UP_BUTTON_GPIO);
+        gpio_pullup_en(VOLUME_DOWN_BUTTON_GPIO);
+
         knob_config_t cfg = {
             .default_direction = 0,
             .gpio_encoder_a = VOLUME_UP_BUTTON_GPIO,
@@ -331,7 +340,7 @@ private:
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.radio.play",
-            "Play Ukrainian internet radio station by index: 0=DJFM, 1=Lounge FM, 2=Radio NV, 3=Ukrainske Radio, 4=Radio Relax, 5=Radio Melodia",
+            "Turn on and play Ukrainian internet radio station. Stations: 0=DJFM, 1=Lounge FM, 2=Radio NV (Радио НВ), 3=Ukrainske Radio (Українське радіо), 4=Radio Relax (Радио Релакс), 5=Radio Melodia (Радио Мелодия). Use 0 if user just asks to turn on radio.",
             PropertyList({
                 Property("station", kPropertyTypeInteger, 0, 0, kStationCount - 1)
             }),
@@ -347,7 +356,7 @@ private:
             });
 
         mcp.AddTool("self.radio.stop",
-            "Stop internet radio playback",
+            "Turn off and stop internet radio playback",
             PropertyList(),
             [](const PropertyList& props) -> ReturnValue {
                 g_radio.Stop();
