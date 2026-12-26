@@ -1233,6 +1233,7 @@ idf_component_register(SRCS ${SOURCES}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES
                         esp_pm
+                        esp_http_client
                         esp_psram
                         esp_netif
                         esp_eth
