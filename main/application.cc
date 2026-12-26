@@ -385,7 +385,7 @@ void Application::HandleActivationDoneEvent() {
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     if (!has_error) {
         Schedule([this]() {
@@ -1113,10 +1113,16 @@ void Application::HandleStateChangedEvent() {
                 display->SetEmotion(
                     "neutral");  // Then set emotion (wechat mode checks child count)
             }
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
-            break;
-        case kDeviceStateConnecting:
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(true);
+        Schedule([this]() {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            if (GetDeviceState() == kDeviceStateIdle) {
+                audio_service_.EnableWakeWordDetection(true);
+            }
+        });
+        break;
+                  case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
