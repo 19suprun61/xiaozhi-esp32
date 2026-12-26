@@ -11,15 +11,156 @@
 #include "assets/lang_config.h"
 
 #include <esp_log.h>
+#include <esp_http_client.h>
+#include <esp_audio_dec_default.h>
+#include <esp_audio_dec.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <iot_knob.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <atomic>
+#include <vector>
+#include <string>
 
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
 #endif
 
 #define TAG "CompactWifiBoard"
+
+struct RadioStation {
+    const char* name;
+    const char* url;
+};
+
+static const RadioStation kStations[] = {
+    {"DJFM", "http://brg.ua"},
+    {"Lounge FM", "http://radiogroup.com.ua"},
+    {"Radio NV", "http://91.218.212"},
+    {"Українське радіо", "http://nrcu.gov.ua"},
+    {"Радіо Relax", "http://radiorelax.ua"},
+    {"Радіо Мелодія", "http://melodiafm.ua"}
+};
+static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
+
+class InternetRadioPlayer {
+public:
+    void Play(int index) {
+        if (index < 0) index = kStationCount - 1;
+        if (index >= kStationCount) index = 0;
+        Stop();
+        current_index_ = index;
+        running_ = true;
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 8192, this, 3, &task_handle_, 1);
+    }
+
+    void Next() {
+        Play((current_index_ + 1) % kStationCount);
+    }
+
+    void Stop() {
+        running_ = false;
+        if (task_handle_ != nullptr) {
+            for (int i = 0; i < 30 && task_handle_ != nullptr; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
+    }
+
+    bool IsPlaying() const { return running_; }
+    int CurrentIndex() const { return current_index_; }
+
+private:
+    std::atomic<bool> running_{false};
+    int current_index_ = 0;
+    TaskHandle_t task_handle_ = nullptr;
+
+    static void TaskEntry(void* arg) {
+        static_cast<InternetRadioPlayer*>(arg)->Run();
+    }
+
+    void Run() {
+        const char* url = kStations[current_index_].url;
+        ESP_LOGI(TAG, "Starting radio [%s]: %s", kStations[current_index_].name, url);
+
+        esp_audio_dec_register_default();
+        esp_audio_dec_cfg_t dec_cfg = {};
+        dec_cfg.type = ESP_AUDIO_TYPE_MP3;
+        esp_audio_dec_handle_t decoder = nullptr;
+        if (esp_audio_dec_open(&dec_cfg, &decoder) != ESP_AUDIO_ERR_OK || !decoder) {
+            ESP_LOGE(TAG, "Failed to open MP3 decoder");
+            running_ = false;
+            task_handle_ = nullptr;
+            vTaskDelete(nullptr);
+            return;
+        }
+
+        esp_http_client_config_t http_cfg = {};
+        http_cfg.url = url;
+        http_cfg.timeout_ms = 8000;
+        http_cfg.buffer_size = 4096;
+        http_cfg.user_agent = "ESP32-WebRadio/1.0";
+        esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+
+        auto codec = Board::GetInstance().GetAudioCodec();
+        codec->EnableOutput(true);
+
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client, 0);
+            std::vector<uint8_t> in_buf(2048);
+            std::vector<uint8_t> out_buf(8192);
+            size_t valid_bytes = 0;
+
+            while (running_) {
+                if (valid_bytes < in_buf.size() / 2) {
+                    int r = esp_http_client_read(client, reinterpret_cast<char*>(in_buf.data() + valid_bytes), in_buf.size() - valid_bytes);
+                    if (r <= 0) {
+                        vTaskDelay(pdMS_TO_TICKS(50));
+                        continue;
+                    }
+                    valid_bytes += r;
+                }
+
+                esp_audio_dec_in_raw_t raw = {};
+                raw.buffer = in_buf.data();
+                raw.len = valid_bytes;
+
+                esp_audio_dec_out_frame_t frame = {};
+                frame.buffer = out_buf.data();
+                frame.len = out_buf.size();
+
+                esp_audio_dec_out_frame_t* frame_ptr = &frame;
+                esp_audio_err_t err = esp_audio_dec_process(decoder, &raw, frame_ptr);
+
+                if (raw.consumed > 0 && raw.consumed <= valid_bytes) {
+                    memmove(in_buf.data(), in_buf.data() + raw.consumed, valid_bytes - raw.consumed);
+                    valid_bytes -= raw.consumed;
+                } else if (err != ESP_AUDIO_ERR_OK) {
+                    valid_bytes = 0;
+                }
+
+                if (err == ESP_AUDIO_ERR_OK && frame.decoded_size > 0) {
+                    int samples = frame.decoded_size / sizeof(int16_t);
+                    std::vector<int16_t> pcm(reinterpret_cast<int16_t*>(out_buf.data()),
+                                             reinterpret_cast<int16_t*>(out_buf.data()) + samples);
+                    codec->OutputData(pcm);
+                }
+            }
+            esp_http_client_close(client);
+        }
+
+        esp_http_client_cleanup(client);
+        esp_audio_dec_close(decoder);
+        esp_audio_dec_unregister_default();
+        running_ = false;
+        task_handle_ = nullptr;
+        vTaskDelete(nullptr);
+    }
+};
+
+static InternetRadioPlayer g_radio;
 
 class CompactWifiBoard : public WifiBoard {
 private:
@@ -29,10 +170,9 @@ private:
     Display* display_ = nullptr;
     Button boot_button_;
     Button touch_button_;
-    Button volume_up_button_;
-    Button volume_down_button_;
+    knob_handle_t knob_ = nullptr;
 
-    void InitializeDisplayI2c() {
+    void InitializeDisplayIc() {
         i2c_master_bus_config_t bus_config = {
             .i2c_port = (i2c_port_t)0,
             .sda_io_num = DISPLAY_SDA_PIN,
@@ -49,12 +189,10 @@ private:
     }
 
     void InitializeSsd1306Display() {
-        // SSD1306 config
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
             .scl_speed_hz = 400 * 1000,
             .control_phase_bytes = 1,
-            .dc_bit_offset = 6,
             .lcd_cmd_bits = 8,
             .lcd_param_bits = 8,
             .on_color_trans_done = nullptr,
@@ -64,10 +202,8 @@ private:
                 .disable_control_phase = 0,
             },
         };
-
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io_));
 
-        ESP_LOGI(TAG, "Install SSD1306 driver");
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
@@ -82,26 +218,51 @@ private:
 #else
         ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io_, &panel_config, &panel_));
 #endif
-        ESP_LOGI(TAG, "SSD1306 driver installed");
-
-        // Reset the display
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
         if (esp_lcd_panel_init(panel_) != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to initialize display");
             display_ = new NoDisplay();
             return;
         }
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
-
-        // Set the display to on
-        ESP_LOGI(TAG, "Turning display on");
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
-
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+    }
+
+    static void OnKnobLeft(void* arg, void* data) {
+        auto* board = static_cast<CompactWifiBoard*>(data);
+        auto codec = board->GetAudioCodec();
+        int volume = codec->output_volume() - 5;
+        if (volume < 0) volume = 0;
+        codec->SetOutputVolume(volume);
+    }
+
+    static void OnKnobRight(void* arg, void* data) {
+        auto* board = static_cast<CompactWifiBoard*>(data);
+        auto codec = board->GetAudioCodec();
+        int volume = codec->output_volume() + 5;
+        if (volume > 100) volume = 100;
+        codec->SetOutputVolume(volume);
+    }
+
+    void InitializeKnob() {
+        knob_config_t cfg = {
+            .default_direction = 0,
+            .gpio_encoder_a = VOLUME_UP_BUTTON_GPIO,
+            .gpio_encoder_b = VOLUME_DOWN_BUTTON_GPIO,
+        };
+        knob_ = iot_knob_create(&cfg);
+        if (knob_) {
+            iot_knob_register_cb(knob_, KNOB_LEFT, OnKnobLeft, this);
+            iot_knob_register_cb(knob_, KNOB_RIGHT, OnKnobRight, this);
+        }
     }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (g_radio.IsPlaying()) {
+                g_radio.Stop();
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
@@ -109,58 +270,65 @@ private:
             }
             app.ToggleChatState();
         });
+
+        boot_button_.OnDoubleClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() != kDeviceStateIdle) {
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+            if (g_radio.IsPlaying()) {
+                g_radio.Next();
+            } else {
+                g_radio.Play(0);
+            }
+        });
+
         touch_button_.OnPressDown([this]() {
+            if (g_radio.IsPlaying()) g_radio.Stop();
             Application::GetInstance().StartListening();
         });
         touch_button_.OnPressUp([this]() {
             Application::GetInstance().StopListening();
         });
-
-        volume_up_button_.OnClick([this]() {
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() + 10;
-            if (volume > 100) {
-                volume = 100;
-            }
-            codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
-        });
-
-        volume_up_button_.OnLongPress([this]() {
-            GetAudioCodec()->SetOutputVolume(100);
-            GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
-        });
-
-        volume_down_button_.OnClick([this]() {
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() - 10;
-            if (volume < 0) {
-                volume = 0;
-            }
-            codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
-        });
-
-        volume_down_button_.OnLongPress([this]() {
-            GetAudioCodec()->SetOutputVolume(0);
-            GetDisplay()->ShowNotification(Lang::Strings::MUTED);
-        });
     }
 
-    // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool("self.radio.play",
+            "Play Ukrainian internet radio station by index: 0=DJFM, 1=Lounge FM, 2=Radio NV, 3=Ukrainske Radio, 4=Radio Relax, 5=Radio Melodia",
+            PropertyList({
+                Property("station", kPropertyTypeInteger, 0, 0, kStationCount - 1)
+            }),
+            [](const PropertyList& props) -> ReturnValue {
+                int idx = props["station"].value<int>();
+                auto& app = Application::GetInstance();
+                app.Schedule([idx]() {
+                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    Application::GetInstance().SetDeviceState(kDeviceStateIdle);
+                    g_radio.Play(idx);
+                });
+                return std::string("Playing ") + kStations[idx].name;
+            });
+
+        mcp.AddTool("self.radio.stop",
+            "Stop internet radio playback",
+            PropertyList(),
+            [](const PropertyList& props) -> ReturnValue {
+                g_radio.Stop();
+                return std::string("Radio stopped");
+            });
     }
 
 public:
     CompactWifiBoard() :
         boot_button_(BOOT_BUTTON_GPIO),
-        touch_button_(TOUCH_BUTTON_GPIO),
-        volume_up_button_(VOLUME_UP_BUTTON_GPIO),
-        volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
-        InitializeDisplayI2c();
+        touch_button_(TOUCH_BUTTON_GPIO) {
+        InitializeDisplayIc();
         InitializeSsd1306Display();
         InitializeButtons();
+        InitializeKnob();
         InitializeTools();
     }
 
