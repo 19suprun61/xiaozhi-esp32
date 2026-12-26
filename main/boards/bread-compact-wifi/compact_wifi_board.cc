@@ -39,7 +39,7 @@ static const RadioStation kStations[] = {
     {"DJFM", "http://brg.ua"},
     {"Lounge FM", "http://radiogroup.com.ua"},
     {"Radio NV", "http://91.218.212"},
-    {"Українське радіо", "http://nrcu.gov.ua"},
+    {"Українське радіо", "http://ukr.radio"},
     {"Радіо Relax", "http://radiorelax.ua"},
     {"Радіо Мелодія", "http://melodiafm.ua"}
 };
