@@ -12,6 +12,7 @@
 
 #include <esp_log.h>
 #include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <esp_audio_dec_default.h>
 #include <esp_audio_dec.h>
 #include <esp_heap_caps.h>
@@ -41,8 +42,8 @@ struct RadioStation {
 static const RadioStation kStations[] = {
     {"Українське радіо", "http://" "91.218.213.49:8000" "/ur1-mp3"},
     {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
-    {"DJFM", "http://" "cast.brg.ua" "/djfm_main_public_mp3_lq"},
-    {"Lounge FM", "http://" "radiogroup.com.ua" "/loungefm"}
+    {"Радіо Промінь", "http://" "91.218.213.49:8000" "/ur2-mp3"},
+    {"DJFM", "https://" "cast.brg.ua" "/djfm_main_public_mp3_hq"}
 };
 static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
@@ -54,7 +55,7 @@ public:
         Stop();
         current_index_ = index;
         running_ = true;
-        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 3, &task_handle_, 1);
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 4, &task_handle_, 1);
     }
 
     void Next() {
@@ -68,6 +69,8 @@ public:
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
         }
+        auto& app = Application::GetInstance();
+        app.GetAudioService().EnableWakeWordDetection(true);
     }
 
     bool IsPlaying() const { return running_; }
@@ -89,10 +92,13 @@ private:
             dec_registered = true;
         }
 
+        auto& app = Application::GetInstance();
+        app.GetAudioService().EnableWakeWordDetection(false);
+
         const char* url = kStations[current_index_].url;
         ESP_LOGI(TAG, "Starting radio [%s]: %s", kStations[current_index_].name, url);
 
-        constexpr size_t kRingSize = 131072; // 128 KB buffer in PSRAM
+        constexpr size_t kRingSize = 131072; // 128 KB ring buffer in PSRAM
         uint8_t* ring = static_cast<uint8_t*>(heap_caps_malloc(kRingSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!ring) {
             ring = static_cast<uint8_t*>(malloc(32768));
@@ -104,13 +110,6 @@ private:
         if (out_rate <= 0) out_rate = 24000;
 
         while (running_ && ring) {
-            // Pause radio automatically whenever Alexa is listening or speaking
-            auto state = Application::GetInstance().GetDeviceState();
-            if (state != kDeviceStateIdle) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
-
             esp_audio_dec_cfg_t dec_cfg = {};
             dec_cfg.type = ESP_AUDIO_TYPE_MP3;
             esp_audio_dec_handle_t decoder = nullptr;
@@ -124,6 +123,7 @@ private:
             http_cfg.timeout_ms = 8000;
             http_cfg.buffer_size = 16384;
             http_cfg.user_agent = "ESP32-Radio/1.0";
+            http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
             http_cfg.disable_auto_redirect = false;
             http_cfg.max_redirection_count = 3;
             esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
@@ -137,12 +137,6 @@ private:
                 int empty_reads = 0;
 
                 while (running_) {
-                    // Immediately stop streaming if Alexa wakes up
-                    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-                        running_ = false;
-                        break;
-                    }
-
                     if (valid_bytes < ring_cap - 8192) {
                         int to_read = static_cast<int>(ring_cap - valid_bytes);
                         if (to_read > 8192) to_read = 8192;
@@ -159,7 +153,7 @@ private:
                     }
 
                     if (!prebuffered) {
-                        if (valid_bytes < 32768) {
+                        if (valid_bytes < 24576) {
                             vTaskDelay(pdMS_TO_TICKS(20));
                             continue;
                         }
@@ -384,7 +378,7 @@ private:
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.radio.play",
-            "Play Ukrainian internet radio station: 0=Ukrainske Radio (Українське радіо), 1=Radio NV (Радио НВ), 2=DJFM, 3=Lounge FM. Use 0 by default.",
+            "Play Ukrainian internet radio station. ALWAYS use this tool for ANY radio request, NEVER use built-in chinese music search. Stations: 0=Ukrainske Radio (Українське радіо), 1=Radio NV (Радио НВ), 2=Radio Promin (Радіо Промінь), 3=DJFM. Use 0 by default.",
             PropertyList({
                 Property("station", kPropertyTypeInteger, 0, 0, kStationCount - 1)
             }),
@@ -417,6 +411,15 @@ public:
         InitializeButtons();
         InitializeKnob();
         InitializeTools();
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        // Never enter light sleep while radio is playing
+        if (g_radio.IsPlaying() && level == PowerSaveLevel::LOW_POWER) {
+            WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            return;
+        }
+        WifiBoard::SetPowerSaveLevel(level);
     }
 
     virtual Led* GetLed() override {
