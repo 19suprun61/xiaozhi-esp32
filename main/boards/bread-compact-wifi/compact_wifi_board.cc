@@ -39,7 +39,7 @@ static const RadioStation kStations[] = {
     {"DJFM", "http://brg.ua"},
     {"Lounge FM", "http://radiogroup.com.ua"},
     {"Radio NV", "http://91.218.212"},
-    {"Українське радіо", "http://ukr.radio"},
+    {"Українське радіо", "http://nrcu.gov.ua"},
     {"Радіо Relax", "http://radiorelax.ua"},
     {"Радіо Мелодія", "http://melodiafm.ua"}
 };
@@ -105,14 +105,15 @@ private:
         esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
 
         auto codec = Board::GetInstance().GetAudioCodec();
-        int orig_rate = codec->output_sample_rate();
-        bool rate_updated = false;
+        int out_rate = codec->output_sample_rate();
+        if (out_rate <= 0) out_rate = 24000;
 
         if (esp_http_client_open(client, 0) == ESP_OK) {
             esp_http_client_fetch_headers(client);
             std::vector<uint8_t> in_buf(4096);
             std::vector<uint8_t> out_buf(16384);
             size_t valid_bytes = 0;
+            double phase = 0.0;
 
             while (running_) {
                 if (valid_bytes < in_buf.size() / 2) {
@@ -142,28 +143,47 @@ private:
                 }
 
                 if (err == ESP_AUDIO_ERR_OK && frame.decoded_size > 0) {
-                    if (!rate_updated) {
-                        esp_audio_dec_info_t info = {};
-                        if (esp_audio_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK && info.sample_rate > 0) {
-                            codec->SetOutputSampleRate(info.sample_rate);
-                            rate_updated = true;
+                    esp_audio_dec_info_t info = {};
+                    int in_rate = 44100;
+                    int channels = 2;
+                    if (esp_audio_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
+                        if (info.sample_rate > 0) in_rate = info.sample_rate;
+                        if (info.channel > 0) channels = info.channel;
+                    }
+
+                    const int16_t* src = reinterpret_cast<const int16_t*>(out_buf.data());
+                    int total_samples = frame.decoded_size / sizeof(int16_t);
+                    int in_frames = total_samples / channels;
+
+                    std::vector<int16_t> mono(in_frames);
+                    for (int i = 0; i < in_frames; ++i) {
+                        if (channels >= 2) {
+                            mono[i] = static_cast<int16_t>((static_cast<int32_t>(src[i * channels]) + src[i * channels + 1]) / 2);
+                        } else {
+                            mono[i] = src[i];
                         }
                     }
-                    if (!codec->output_enabled()) {
-                        codec->EnableOutput(true);
+
+                    double step = static_cast<double>(in_rate) / static_cast<double>(out_rate);
+                    std::vector<int16_t> pcm;
+                    pcm.reserve(static_cast<size_t>(in_frames / step) + 4);
+                    while (phase < in_frames) {
+                        pcm.push_back(mono[static_cast<int>(phase)]);
+                        phase += step;
                     }
-                    int samples = frame.decoded_size / sizeof(int16_t);
-                    std::vector<int16_t> pcm(reinterpret_cast<int16_t*>(out_buf.data()),
-                                             reinterpret_cast<int16_t*>(out_buf.data()) + samples);
-                    codec->OutputData(pcm);
+                    phase -= in_frames;
+
+                    if (!pcm.empty()) {
+                        if (!codec->output_enabled()) {
+                            codec->EnableOutput(true);
+                        }
+                        codec->OutputData(pcm);
+                    }
                 }
             }
             esp_http_client_close(client);
         }
 
-        if (rate_updated) {
-            codec->SetOutputSampleRate(orig_rate);
-        }
         esp_http_client_cleanup(client);
         esp_audio_dec_close(decoder);
         esp_audio_dec_unregister_default();
