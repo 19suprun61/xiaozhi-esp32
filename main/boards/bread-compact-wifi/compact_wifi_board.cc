@@ -108,7 +108,8 @@ private:
         codec->EnableOutput(true);
 
         if (esp_http_client_open(client, 0) == ESP_OK) {
-            esp_http_client_fetch_headers(client, 0);
+            esp_http_client_fetch_headers(client);
+
             std::vector<uint8_t> in_buf(2048);
             std::vector<uint8_t> out_buf(8192);
             size_t valid_bytes = 0;
