@@ -36,13 +36,14 @@ struct RadioStation {
 };
 
 static const RadioStation kStations[] = {
-    {"DJFM", "http://brg.ua"},
-    {"Lounge FM", "http://radiogroup.com.ua"},
-    {"Radio NV", "http://91.218.212"},
-    {"Українське радіо", "http://nrcu.gov.ua"},
-    {"Радіо Relax", "http://radiorelax.ua"},
-    {"Радіо Мелодія", "http://melodiafm.ua"}
+    {"DJFM", "https://" "cast.brg.ua" "/djfm_main_public_mp3_hq"},
+    {"Lounge FM", "https://" "cast.mediaonline.net.ua" "/loungefm"},
+    {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
+    {"Українське радіо", "http://" "91.218.213.49:8000" "/ur1-mp3"},
+    {"Радіо Relax", "https://" "online.radiorelax.ua" "/RadioRelax"},
+    {"Радіо Мелодія", "https://" "online.melodiafm.ua" "/MelodiaFM"}
 };
+
 static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
 class InternetRadioPlayer {
