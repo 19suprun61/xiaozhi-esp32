@@ -12,7 +12,6 @@
 
 #include <esp_log.h>
 #include <esp_http_client.h>
-#include <esp_crt_bundle.h>
 #include <esp_audio_dec_default.h>
 #include <esp_audio_dec.h>
 #include <esp_heap_caps.h>
@@ -40,12 +39,10 @@ struct RadioStation {
 };
 
 static const RadioStation kStations[] = {
-    {"DJFM", "http://" "cast.brg.ua:8000" "/djfmfm_main_public_mp3_hq"},
-    {"Lounge FM", "http://" "cast.mediaonline.net.ua" "/loungefm"},
-    {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
     {"Українське радіо", "http://" "91.218.213.49:8000" "/ur1-mp3"},
-    {"Радіо Relax", "http://" "online.radiorelax.ua" "/RadioRelax"},
-    {"Радіо Мелодія", "http://" "online.melodiafm.ua" "/MelodiaFM"}
+    {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
+    {"DJFM", "http://" "cast.brg.ua" "/djfm_main_public_mp3_lq"},
+    {"Lounge FM", "http://" "radiogroup.com.ua" "/loungefm"}
 };
 static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
@@ -57,7 +54,7 @@ public:
         Stop();
         current_index_ = index;
         running_ = true;
-        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 4, &task_handle_, 1);
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 3, &task_handle_, 1);
     }
 
     void Next() {
@@ -67,13 +64,9 @@ public:
     void Stop() {
         running_ = false;
         if (task_handle_ != nullptr) {
-            for (int i = 0; i < 50 && task_handle_ != nullptr; ++i) {
+            for (int i = 0; i < 40 && task_handle_ != nullptr; ++i) {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
-        }
-        auto& app = Application::GetInstance();
-        if (app.GetDeviceState() == kDeviceStateIdle) {
-            app.SetDeviceState(kDeviceStateIdle);
         }
     }
 
@@ -111,6 +104,13 @@ private:
         if (out_rate <= 0) out_rate = 24000;
 
         while (running_ && ring) {
+            // Pause radio automatically whenever Alexa is listening or speaking
+            auto state = Application::GetInstance().GetDeviceState();
+            if (state != kDeviceStateIdle) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+
             esp_audio_dec_cfg_t dec_cfg = {};
             dec_cfg.type = ESP_AUDIO_TYPE_MP3;
             esp_audio_dec_handle_t decoder = nullptr;
@@ -121,12 +121,11 @@ private:
 
             esp_http_client_config_t http_cfg = {};
             http_cfg.url = url;
-            http_cfg.timeout_ms = 10000;
+            http_cfg.timeout_ms = 8000;
             http_cfg.buffer_size = 16384;
-            http_cfg.user_agent = "Mozilla/5.0";
-            http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            http_cfg.user_agent = "ESP32-Radio/1.0";
             http_cfg.disable_auto_redirect = false;
-            http_cfg.max_redirection_count = 5;
+            http_cfg.max_redirection_count = 3;
             esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
 
             if (esp_http_client_open(client, 0) == ESP_OK) {
@@ -138,7 +137,12 @@ private:
                 int empty_reads = 0;
 
                 while (running_) {
-                    // Top up ring buffer from network
+                    // Immediately stop streaming if Alexa wakes up
+                    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                        running_ = false;
+                        break;
+                    }
+
                     if (valid_bytes < ring_cap - 8192) {
                         int to_read = static_cast<int>(ring_cap - valid_bytes);
                         if (to_read > 8192) to_read = 8192;
@@ -147,16 +151,15 @@ private:
                             valid_bytes += r;
                             empty_reads = 0;
                         } else if (r == 0) {
-                            if (++empty_reads > 60) break; // Reconnect on dropped stream
+                            if (++empty_reads > 50) break;
                             vTaskDelay(pdMS_TO_TICKS(20));
                         } else {
-                            break; // Reconnect on network error
+                            break;
                         }
                     }
 
-                    // Wait for 24 KB initial prebuffer so playback never stutters
                     if (!prebuffered) {
-                        if (valid_bytes < 24576) {
+                        if (valid_bytes < 32768) {
                             vTaskDelay(pdMS_TO_TICKS(20));
                             continue;
                         }
@@ -217,7 +220,7 @@ private:
                         }
                         phase -= in_frames;
 
-                        if (!pcm.empty()) {
+                        if (!pcm.empty() && running_) {
                             codec->EnableOutput(true);
                             codec->OutputData(pcm);
                         }
@@ -381,7 +384,7 @@ private:
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.radio.play",
-            "Turn on and play Ukrainian internet radio station. Stations: 0=DJFM, 1=Lounge FM, 2=Radio NV (Радио НВ), 3=Ukrainske Radio (Українське радіо), 4=Radio Relax (Радио Релакс), 5=Radio Melodia (Радио Мелодия). Use 0 if user just asks to turn on radio.",
+            "Play Ukrainian internet radio station: 0=Ukrainske Radio (Українське радіо), 1=Radio NV (Радио НВ), 2=DJFM, 3=Lounge FM. Use 0 by default.",
             PropertyList({
                 Property("station", kPropertyTypeInteger, 0, 0, kStationCount - 1)
             }),
@@ -397,7 +400,7 @@ private:
             });
 
         mcp.AddTool("self.radio.stop",
-            "Turn off and stop internet radio playback",
+            "Stop internet radio playback",
             PropertyList(),
             [](const PropertyList& props) -> ReturnValue {
                 g_radio.Stop();
