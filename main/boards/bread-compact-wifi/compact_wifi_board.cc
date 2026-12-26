@@ -53,7 +53,7 @@ public:
         Stop();
         current_index_ = index;
         running_ = true;
-        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 8192, this, 3, &task_handle_, 1);
+        xTaskCreatePinnedToCore(TaskEntry, "web_radio", 8192, this, 4, &task_handle_, 1);
     }
 
     void Next() {
@@ -63,7 +63,7 @@ public:
     void Stop() {
         running_ = false;
         if (task_handle_ != nullptr) {
-            for (int i = 0; i < 30 && task_handle_ != nullptr; ++i) {
+            for (int i = 0; i < 40 && task_handle_ != nullptr; ++i) {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
         }
@@ -99,19 +99,19 @@ private:
 
         esp_http_client_config_t http_cfg = {};
         http_cfg.url = url;
-        http_cfg.timeout_ms = 8000;
-        http_cfg.buffer_size = 4096;
-        http_cfg.user_agent = "ESP32-WebRadio/1.0";
+        http_cfg.timeout_ms = 10000;
+        http_cfg.buffer_size = 8192;
+        http_cfg.user_agent = "Mozilla/5.0";
         esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
 
         auto codec = Board::GetInstance().GetAudioCodec();
-        codec->EnableOutput(true);
+        int orig_rate = codec->output_sample_rate();
+        bool rate_updated = false;
 
         if (esp_http_client_open(client, 0) == ESP_OK) {
             esp_http_client_fetch_headers(client);
-
-            std::vector<uint8_t> in_buf(2048);
-            std::vector<uint8_t> out_buf(8192);
+            std::vector<uint8_t> in_buf(4096);
+            std::vector<uint8_t> out_buf(16384);
             size_t valid_bytes = 0;
 
             while (running_) {
@@ -132,8 +132,7 @@ private:
                 frame.buffer = out_buf.data();
                 frame.len = out_buf.size();
 
-                esp_audio_dec_out_frame_t* frame_ptr = &frame;
-                esp_audio_err_t err = esp_audio_dec_process(decoder, &raw, frame_ptr);
+                esp_audio_err_t err = esp_audio_dec_process(decoder, &raw, &frame);
 
                 if (raw.consumed > 0 && raw.consumed <= valid_bytes) {
                     memmove(in_buf.data(), in_buf.data() + raw.consumed, valid_bytes - raw.consumed);
@@ -143,6 +142,16 @@ private:
                 }
 
                 if (err == ESP_AUDIO_ERR_OK && frame.decoded_size > 0) {
+                    if (!rate_updated) {
+                        esp_audio_dec_info_t info = {};
+                        if (esp_audio_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK && info.sample_rate > 0) {
+                            codec->SetOutputSampleRate(info.sample_rate);
+                            rate_updated = true;
+                        }
+                    }
+                    if (!codec->output_enabled()) {
+                        codec->EnableOutput(true);
+                    }
                     int samples = frame.decoded_size / sizeof(int16_t);
                     std::vector<int16_t> pcm(reinterpret_cast<int16_t*>(out_buf.data()),
                                              reinterpret_cast<int16_t*>(out_buf.data()) + samples);
@@ -152,6 +161,9 @@ private:
             esp_http_client_close(client);
         }
 
+        if (rate_updated) {
+            codec->SetOutputSampleRate(orig_rate);
+        }
         esp_http_client_cleanup(client);
         esp_audio_dec_close(decoder);
         esp_audio_dec_unregister_default();
@@ -306,7 +318,7 @@ private:
                 int idx = props["station"].value<int>();
                 auto& app = Application::GetInstance();
                 app.Schedule([idx]() {
-                    vTaskDelay(pdMS_TO_TICKS(1500));
+                    vTaskDelay(pdMS_TO_TICKS(2500));
                     Application::GetInstance().SetDeviceState(kDeviceStateIdle);
                     g_radio.Play(idx);
                 });
