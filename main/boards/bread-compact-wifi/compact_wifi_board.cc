@@ -37,11 +37,14 @@ static const char* kRadioNvUrl = "http://" "91.218.212.84:8000" "/radionv.mp3";
 
 class InternetRadioPlayer {
 public:
-    void Play() {
+        void Play() {
         Stop();
         running_ = true;
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 4, &task_handle_, 1);
     }
+
+
 
     void Stop() {
         running_ = false;
