@@ -36,7 +36,6 @@ CONFIG_LV_USE_SNAPSHOT=y
 # (chunked to LV_MEM_SIZE — TLSF rejects a single add_pool larger than this).
 # Variants that set CONFIG_SPIRAM=n are switched back to CLIB malloc in
 # scripts/build.py; do not repeat that override on each board.
-CONFIG_USE_AFE_WAKE_WORD=y
 CONFIG_USE_CUSTOM_WAKE_WORD=y
 CONFIG_CUSTOM_WAKE_WORD="a li sa"
 CONFIG_CUSTOM_WAKE_WORD_DISPLAY="Алиса"
