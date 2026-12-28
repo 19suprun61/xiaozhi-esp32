@@ -378,7 +378,7 @@ private:
                     for (int i = 0; i < 150; ++i) {
                         vTaskDelay(pdMS_TO_TICKS(100));
                         if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                            vTaskDelay(pdMS_TO_TICKS(600));
+                            vTaskDelay(pdMS_TO_TICKS(1800));
                             break;
                         }
                     }
