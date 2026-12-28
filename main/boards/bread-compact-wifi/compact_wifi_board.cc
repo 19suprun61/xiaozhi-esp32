@@ -33,18 +33,33 @@
 
 #define TAG "CompactWifiBoard"
 
-static const char* kRadioNvUrl = "http://" "91.218.212.84:8000" "/radionv.mp3";
+struct RadioStation {
+    const char* name;
+    const char* url;
+};
+
+static const RadioStation kStations[] = {
+    {"Radio NV", "http://" "91.218.212.84:8000" "/radionv.mp3"},
+    {"Радіо Промінь", "http://" "91.218.213.49:8000" "/ur2-mp3"},
+    {"Українське радіо", "http://" "91.218.213.49:8000" "/ur1-mp3"}
+};
+static constexpr int kStationCount = sizeof(kStations) / sizeof(kStations[0]);
 
 class InternetRadioPlayer {
 public:
-        void Play() {
+    void Play(int index = 0) {
+        if (index < 0) index = kStationCount - 1;
+        if (index >= kStationCount) index = 0;
         Stop();
+        current_index_ = index;
         running_ = true;
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         xTaskCreatePinnedToCore(TaskEntry, "web_radio", 12288, this, 4, &task_handle_, 1);
     }
 
-
+    void Next() {
+        Play((current_index_ + 1) % kStationCount);
+    }
 
     void Stop() {
         running_ = false;
@@ -58,9 +73,11 @@ public:
     }
 
     bool IsPlaying() const { return running_; }
+    int CurrentIndex() const { return current_index_; }
 
 private:
     std::atomic<bool> running_{false};
+    int current_index_ = 0;
     TaskHandle_t task_handle_ = nullptr;
 
     static void TaskEntry(void* arg) {
@@ -77,7 +94,8 @@ private:
         auto& app = Application::GetInstance();
         app.GetAudioService().EnableWakeWordDetection(false);
 
-        ESP_LOGI(TAG, "Starting Radio NV: %s", kRadioNvUrl);
+        const char* url = kStations[current_index_].url;
+        ESP_LOGI(TAG, "Starting radio [%s]: %s", kStations[current_index_].name, url);
 
         constexpr size_t kRingSize = 131072; // 128 KB ring buffer in PSRAM
         uint8_t* ring = static_cast<uint8_t*>(heap_caps_malloc(kRingSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -91,7 +109,6 @@ private:
         if (out_rate <= 0) out_rate = 24000;
 
         while (running_ && ring) {
-            // Stop immediately if Alexa wakes up or enters dialogue
             if (app.GetDeviceState() != kDeviceStateIdle) {
                 running_ = false;
                 break;
@@ -106,7 +123,7 @@ private:
             }
 
             esp_http_client_config_t http_cfg = {};
-            http_cfg.url = kRadioNvUrl;
+            http_cfg.url = url;
             http_cfg.timeout_ms = 8000;
             http_cfg.buffer_size = 16384;
             http_cfg.user_agent = "ESP32-Radio/1.0";
@@ -121,7 +138,6 @@ private:
                 int empty_reads = 0;
 
                 while (running_) {
-                    // Stop radio immediately if Alexa is triggered
                     if (app.GetDeviceState() != kDeviceStateIdle) {
                         running_ = false;
                         break;
@@ -344,15 +360,15 @@ private:
         });
 
         boot_button_.OnDoubleClick([this]() {
-            if (g_radio.IsPlaying()) {
-                g_radio.Stop();
-                return;
-            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() != kDeviceStateIdle) {
                 app.SetDeviceState(kDeviceStateIdle);
             }
-            g_radio.Play();
+            if (g_radio.IsPlaying()) {
+                g_radio.Next();
+            } else {
+                g_radio.Play(0);
+            }
         });
 
         touch_button_.OnPressDown([this]() {
@@ -369,12 +385,14 @@ private:
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.radio.play",
-            "Turn on and play Radio NV (Радио НВ). ALWAYS use this tool for ANY radio request, NEVER use built-in chinese music search.",
-            PropertyList(),
+            "Turn on and play Ukrainian radio station: 0=Radio NV, 1=Radio Promin (music), 2=Ukrainske Radio",
+            PropertyList({
+                Property("station", kPropertyTypeInteger, 0, 0, kStationCount - 1)
+            }),
             [](const PropertyList& props) -> ReturnValue {
+                int idx = props["station"].value<int>();
                 auto& app = Application::GetInstance();
-                app.Schedule([]() {
-                    // Wait until Alexa finishes speaking and closes the dialogue cleanly
+                app.Schedule([idx]() {
                     for (int i = 0; i < 150; ++i) {
                         vTaskDelay(pdMS_TO_TICKS(100));
                         if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
@@ -383,18 +401,18 @@ private:
                         }
                     }
                     if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                        g_radio.Play();
+                        g_radio.Play(idx);
                     }
                 });
-                return std::string("Radio NV will start right after this message");
+                return std::string("Playing ") + kStations[idx].name;
             });
 
         mcp.AddTool("self.radio.stop",
-            "Turn off and stop Radio NV playback",
+            "Turn off and stop radio playback",
             PropertyList(),
             [](const PropertyList& props) -> ReturnValue {
                 g_radio.Stop();
-                return std::string("Radio NV stopped");
+                return std::string("Radio stopped");
             });
     }
 
